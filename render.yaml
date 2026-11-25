@@ -1,0 +1,15 @@
+# Render blueprint: the public DEMO of Your Way (fictional data, a separate workspace per visitor).
+# Not the working bot: the free instance has no persistent disk, so demo workspaces start fresh after a restart.
+# The free instance sleeps after ~15 minutes without visitors; the first visit after that takes about a minute.
+services:
+  - type: web
+    name: yourway-demo
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python server.py --public-demo-url $RENDER_EXTERNAL_URL --host 0.0.0.0 --port $PORT
+    healthCheckPath: /
+    autoDeploy: false
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.13.0

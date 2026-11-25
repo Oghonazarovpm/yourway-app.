@@ -1,0 +1,16 @@
+# Caddy obtains and renews the HTTPS certificate automatically.
+# Replace app.example.tj with the real domain (an A record must point to this server), then:
+#   sudo cp deploy/Caddyfile /etc/caddy/Caddyfile && sudo systemctl reload caddy
+# In config.json: "public_url": "https://app.example.tj", "trust_proxy": true
+
+app.example.tj {
+	encode gzip
+	# Lesson videos can be large; the app itself checks size limits.
+	request_body {
+		max_size 1100MB
+	}
+	reverse_proxy 127.0.0.1:8780 {
+		# Do not trust X-Forwarded-For sent by visitors; Caddy sets the real client address.
+		header_up X-Forwarded-For {remote_host}
+	}
+}

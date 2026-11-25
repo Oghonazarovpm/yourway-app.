@@ -1,0 +1,29 @@
+# systemd unit for Your Way (API + Telegram bot in one process).
+# Install: sudo cp deploy/yourway.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now yourway
+# Assumes the app is in /opt/yourway, owned by the dedicated user "yourway", with .venv created there.
+[Unit]
+Description=Your Way — Telegram Mini App and bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=yourway
+Group=yourway
+WorkingDirectory=/opt/yourway
+Environment=APP_HOST=127.0.0.1
+Environment=APP_PORT=8780
+Environment=TZ=Asia/Dushanbe
+ExecStart=/opt/yourway/.venv/bin/python run_product.py
+Restart=on-failure
+RestartSec=10
+# Hardening: the app writes only to data/.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/yourway/data
+# If backup_dir points outside data/, add it here as well, e.g.:
+# ReadWritePaths=/mnt/yourway-backups
+
+[Install]
+WantedBy=multi-user.target

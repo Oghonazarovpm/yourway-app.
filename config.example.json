@@ -1,0 +1,18 @@
+{
+  "token": "PASTE_BOT_TOKEN_LOCALLY",
+  "admin_ids": [
+    123456789
+  ],
+  "bot_username": "v_svoem_tempe_fit_bot",
+  "public_url": "https://your-domain.example",
+  "privacy_text": "",
+  "payment_instructions": "",
+  "community_chat_id": null,
+  "trust_proxy": true,
+  "backup_dir": "",
+  "backup_keep_days": 30,
+  "receipt_retention_days": 0,
+  "video_max_mb": 100,
+  "video_retention_days": 30,
+  "lesson_video_max_mb": 1024
+}

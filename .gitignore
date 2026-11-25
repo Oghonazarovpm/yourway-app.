@@ -1,0 +1,11 @@
+.venv/
+.qa-deps/
+data/
+config.json
+.env
+__pycache__/
+*.log
+
+# local only
+*.sqlite3*
+figma-previews/*.tmp
