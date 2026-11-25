@@ -117,3 +117,6 @@
 
 ## 24.11 — расширенное демо
 - Примеры во всех вкладках (demo_examples.py), демо в автозапуске. qa_tour 34/34, qa_buttons 294 кнопки, 166 тестов OK. Ссылка в data/run/demo-link.txt.
+
+## 25.11 — демо в облаке
+- Код в GitHub (Oghonazarovpm/yourway-app.), демо на Render: https://yourway-demo.onrender.com — проверено: примеры, видео, изоляция (401 без секрета).
