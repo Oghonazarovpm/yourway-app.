@@ -9,6 +9,7 @@ import contextlib
 import json
 import logging
 import math
+import os
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -16,12 +17,13 @@ from pathlib import Path
 from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command
-from aiogram.types import Message, KeyboardButton, ReplyKeyboardMarkup, BotCommand, MenuButtonWebApp, WebAppInfo
+from aiogram.types import Message, KeyboardButton, ReplyKeyboardMarkup, BotCommand, MenuButtonWebApp, WebAppInfo, BufferedInputFile
 from store import Store
 from service import Service
 import community
 
 ROOT = Path(__file__).resolve().parent
+HOME = Path(os.environ.get('YOURWAY_HOME') or ROOT)  # config.json and data/ may live apart from the code (release folder)
 TZ = timezone(timedelta(hours=5))
 MENU = ['🏠 Кабинет', '📝 Анкета', '📅 Мой день', '✅ Выполнено',
         '⚖️ Добавить замер', '📈 Прогресс', '📎 Заключения', '💳 Подписка', '🔔 Напоминания']
@@ -48,9 +50,9 @@ HELP = '''Управление проектом
 /grant ID ДНИ — выдать / продлить доступ после проверки оплаты
 /revoke ID — закрыть доступ к программе
 /assign ID КОД — назначить программу, начать с дня 1
-/lesson КОД ДЕНЬ ТЕКСТ — сохранить материал (до 3000 символов)
+/lesson КОД ДЕНЬ ТЕКСТ — добавить материал в программу (как в приложении: Команда → Контент)
 /person ID — анкета и последние замеры
-/report ID НАЗВАНИЕ — подпись к отправляемому PDF/документу
+/report ID НАЗВАНИЕ — подпись к PDF-документу (появится и в приложении)
 /notify ID ГГГГ-ММ-ДД ЧЧ:ММ ТЕКСТ — уведомление по времени Душанбе
 /canceljob НОМЕР — отменить уведомление
 /jobs — последние уведомления
@@ -78,7 +80,7 @@ def create_dispatcher(db, admins, community_chat=None):
     @dp.message(Command('web'))
     async def web_login(m: Message):
         db.register(m.from_user.id, m.from_user.full_name[:150])
-        service = Service(ROOT / 'data' / 'fitness.sqlite3')
+        service = Service(HOME / 'data' / 'fitness.sqlite3')
         try:
             code = service.code(m.from_user.id)
         finally:
@@ -94,7 +96,7 @@ def create_dispatcher(db, admins, community_chat=None):
         payload = (m.text or '').split(maxsplit=1)
         if len(payload) == 2 and payload[1].startswith('ref_'):
             # Partner link t.me/<bot>?start=ref_<code>; first touch wins, rules in Service.attribute.
-            service = Service(ROOT / 'data' / 'fitness.sqlite3')
+            service = Service(HOME / 'data' / 'fitness.sqlite3')
             try:
                 service.attribute(m.from_user.id, payload[1], 'bot')
             finally:
@@ -103,8 +105,7 @@ def create_dispatcher(db, admins, community_chat=None):
                        'Начните с анкеты. Затем администратор назначит программу и доступ.\n'
                        f'Ваш ID: {m.from_user.id}\n'
                        'Отмена ввода: /cancel. Управление для администратора: /admin.\n'
-                       'Анкета и замеры хранятся у организатора проекта; заполняйте их добровольно. '
-                       'Для удаления данных свяжитесь с организатором.', reply_markup=keyboard())
+                       'Анкета, согласия и удаление аккаунта — в приложении: Профиль → Мои данные.', reply_markup=keyboard())
 
     @dp.message(Command('admin', 'members', 'grant', 'revoke', 'assign', 'lesson', 'person',
                         'report', 'notify', 'jobs', 'canceljob'))
@@ -128,8 +129,9 @@ def create_dispatcher(db, admins, community_chat=None):
                 day = int(day)
                 if not 1 <= day <= 366 or len(body) > 3000:
                     raise ValueError('День 1–366; текст до 3000 символов.')
-                db.run('INSERT OR REPLACE INTO lessons VALUES(?,?,?)', (code, day, body))
-                await m.answer(f'Материал {code}, день {day} сохранён.')
+                title = body.strip().split('\n', 1)[0][:80] or f'День {day}'
+                db.run('INSERT INTO materials(program,day,title,kind,minutes,body) VALUES(?,?,?,?,?,?)', (code, day, title, 'Лекция', 0, body))
+                await m.answer(f'Материал «{title}» добавлен в программу {code}, день {day}. Он виден и в приложении.')
             elif cmd == 'jobs':
                 rows = db.rows('SELECT * FROM jobs ORDER BY id DESC LIMIT 15')
                 await m.answer('\n'.join(f"№{j['id']} · {j['uid']} · {stamp(j['due'])} · {j['status']}" for j in rows) or 'Уведомлений нет.')
@@ -150,11 +152,11 @@ def create_dispatcher(db, admins, community_chat=None):
                     db.run('UPDATE users SET until=0 WHERE id=?', (uid,))
                     await m.answer('Доступ к программе закрыт.')
                 elif cmd == 'assign':
-                    if not db.rows('SELECT 1 FROM lessons WHERE program=?', (rest,)):
-                        raise ValueError('Сначала добавьте материалы через /lesson.')
-                    db.run('UPDATE users SET program=?, started=? WHERE id=?', (rest, time.time(), uid))
-                    db.run('DELETE FROM completed WHERE uid=? AND program=?', (uid, rest))
-                    await m.answer('Программа назначена с первого дня. Отметки этой программы сброшены; замеры сохранены.')
+                    try:
+                        db.assign_program(uid, rest)
+                    except ValueError as e:
+                        await m.answer(str(e) + ' Добавьте материалы через /lesson или в приложении.'); return
+                    await m.answer('Программа назначена с первого дня — так же в приложении. Прежние отметки и замеры сохранены.')
                 elif cmd == 'person':
                     rows = db.rows('SELECT * FROM measurements WHERE uid=? ORDER BY id DESC LIMIT 5', (uid,))
                     await m.answer(f"{u['name']} · {uid}\nЦель: {u['goal'] or 'не заполнена'}\n"
@@ -164,8 +166,15 @@ def create_dispatcher(db, admins, community_chat=None):
                 elif cmd == 'report':
                     if not m.document or not rest or len(rest) > 150:
                         raise ValueError('Отправьте документ с подписью /report ID Название (до 150 символов).')
-                    db.run('INSERT INTO reports(uid,file_id,title) VALUES(?,?,?)', (uid, m.document.file_id, rest))
-                    await m.answer('Документ сохранён в личном кабинете участника.')
+                    if (m.document.file_size or 0) > 5 * 1024 ** 2:
+                        raise ValueError('Документ до 5 МБ.')
+                    buf = await m.bot.download(m.document)
+                    content = buf.read()
+                    if not content.startswith(b'%PDF-'):
+                        raise ValueError('Нужен PDF.')
+                    db.run('INSERT INTO documents(uid,author,title,filename,created,content) VALUES(?,?,?,?,?,?)',
+                           (uid, m.from_user.id, rest, (m.document.file_name or 'документ.pdf')[:120], time.time(), content))
+                    await m.answer('Документ сохранён: участница увидит его и в боте, и в приложении (Здоровье).')
                 elif cmd == 'notify':
                     date, clock, body = rest.split(maxsplit=2)
                     due = datetime.strptime(date + ' ' + clock, '%Y-%m-%d %H:%M').replace(tzinfo=TZ).timestamp()
@@ -205,39 +214,62 @@ def create_dispatcher(db, admins, community_chat=None):
                 await m.answer('Проверьте ввод: цель 3–500 символов; вес 20–400 кг; талия 30–300 см. Отмена: /cancel.')
             return
         if text == '📝 Анкета':
-            db.run("UPDATE users SET state='goal' WHERE id=?", (uid,))
-            await m.answer('Какова ваша цель? Напишите до 500 символов. Далее — стартовый вес. Отмена: /cancel.')
+            # One intake for both: the app asks for consent first and keeps the answers on the server.
+            await m.answer('Анкета и согласие на обработку данных — в приложении: кнопка «Открыть приложение» внизу. '
+                           'Заполненная анкета сохраняется, повторно заполнять её не нужно.')
+        elif text == '⚖️ Добавить замер' and not db.consent(uid, 'personal'):
+            await m.answer('Сначала заполните анкету и дайте согласие в приложении — после этого замеры можно добавлять и здесь.')
         elif text == '⚖️ Добавить замер':
             db.run("UPDATE users SET state='measure' WHERE id=?", (uid,))
             await m.answer('Введите вес и обхват талии через пробел, например: 68,5 78. Отмена: /cancel.')
         elif text in ('📅 Мой день', '✅ Выполнено'):
+            # Same rules and data as the Mini App: Service.visible_materials / finished.
             if not db.active(uid):
-                await m.answer('Доступ к программе не активен. Свяжитесь с организатором. Ваш ID: ' + str(uid))
+                await m.answer('Доступ к программе не активен. Продлить можно в приложении: Профиль → Подписка.')
+                return
+            if not db.program_ready(uid):
+                await m.answer('Оплата учтена. Команда назначит программу — мы напишем, когда она откроется.')
                 return
             day = db.day(uid)
-            lessons = db.rows('SELECT * FROM lessons WHERE program=? AND day<=? ORDER BY day DESC LIMIT 14', (u['program'], day))
+            if day == 0:
+                await m.answer('Ваш поток ещё не начался. Занятия откроются в день старта.')
+                return
+            today = db.today_materials(uid)
             if text == '✅ Выполнено':
-                if not any(l['day'] == day for l in lessons):
-                    await m.answer('На сегодня материал ещё не опубликован. Отметка не поставлена.')
+                if not today:
+                    await m.answer('На сегодня занятий нет — отмечать нечего.')
                     return
-                db.run('INSERT OR IGNORE INTO completed VALUES(?,?,?,?)', (uid, u['program'], day, time.time()))
-                await m.answer(f'День {day} отмечен выполненным ✅')
-            elif not lessons:
-                await m.answer('Программа назначена. Организатор ещё не добавил материалы.')
+                new = sum(db.finish(uid, x['id']) for x in today)
+                await m.answer(f'День {day}: отмечено выполненным ✅ ({len(today)} из {len(today)}). Отметка видна и в приложении.'
+                               if new else f'День {day} уже отмечен выполненным ✅')
+            elif not today:
+                await m.answer(f'Сегодня день {day}. Новых занятий нет — можно повторить прошлые в приложении (План).')
             else:
-                await m.answer(f'Сейчас день {day}. Последние доступные материалы:')
-                for lesson in reversed(lessons):
-                    await m.answer(f"День {lesson['day']}\n\n{lesson['body']}", protect_content=True)
+                done = {r['material_id'] for r in db.rows('SELECT material_id FROM finished WHERE uid=?', (uid,))}
+                await m.answer(f'Сегодня день {day}:')
+                for x in today:
+                    mark = '✅ ' if x['id'] in done else ''
+                    video = '\nВидео — в приложении: «Открыть приложение».' if x['video_file'] else ''
+                    await m.answer(f"{mark}{x['title']} · {x['kind']}{' · ' + str(x['minutes']) + ' мин' if x['minutes'] else ''}\n\n"
+                                   f"{x['body'] or ''}{video}", protect_content=True)
         elif text == '📈 Прогресс':
-            rows = db.rows('SELECT * FROM measurements WHERE uid=? ORDER BY id DESC LIMIT 15', (uid,))
-            done = db.rows('SELECT COUNT(*) AS n FROM completed WHERE uid=? AND program=?', (uid, u['program']))[0]['n']
-            await m.answer(f"Выполнено дней текущей программы: {done}\nСтартовый вес: {u['start_weight'] or 'не указан'}\n" +
-                           ('\n'.join(f"{stamp(r['created'])}: {r['weight']} кг · талия {r['waist']} см" for r in rows) or 'Замеров пока нет.'))
+            rows = db.rows('SELECT * FROM measurements WHERE uid=? ORDER BY created DESC LIMIT 15', (uid,))
+            done, total = db.program_progress(uid)
+            await m.answer(f'Выполнено занятий программы: {done} из {total}\nСтартовый вес: {u["start_weight"] or "не указан"}\n' +
+                           ('\n'.join(f"{stamp(r['created'])}: {r['weight']} кг · талия {r['waist']} см" for r in rows) or 'Замеров пока нет.') +
+                           '\nГрафики и карточка прогресса — в приложении.')
         elif text == '📎 Заключения':
-            rows = db.rows('SELECT * FROM reports WHERE uid=? ORDER BY id DESC LIMIT 10', (uid,))
-            if not rows:
-                await m.answer('Организатор ещё не загрузил заключения.')
-            for report in rows:
+            if not db.consent(uid, 'medical'):
+                await m.answer('Заключения врача — медицинские данные. Дайте согласие на их обработку в приложении: Профиль → Согласия.')
+                return
+            docs = db.rows('SELECT id,title,filename,content FROM documents WHERE uid=? ORDER BY created DESC LIMIT 10', (uid,))
+            legacy = db.rows('SELECT * FROM reports WHERE uid=? ORDER BY id DESC LIMIT 10', (uid,))  # older bot uploads
+            if not docs and not legacy:
+                await m.answer('Заключений пока нет.')
+            for d in docs:
+                await m.answer_document(BufferedInputFile(d['content'], filename=d['filename'] or 'заключение.pdf'),
+                                        caption=d['title'], protect_content=True)
+            for report in legacy:
                 await m.answer_document(report['file_id'], caption=report['title'], protect_content=True)
         elif text == '🔔 Напоминания':
             enabled = not u['reminders']
@@ -245,7 +277,7 @@ def create_dispatcher(db, admins, community_chat=None):
             await m.answer('Напоминания включены.' if enabled else 'Напоминания выключены.')
         elif text == '💳 Подписка':
             await m.answer(f"Доступ: {'активен' if db.active(uid) else 'не активен'}\nДо: {stamp(u['until'])}\n"
-                           f'Ваш ID: {uid}\nПродление оформляет организатор после проверки оплаты. Автоматическая оплата пока не подключена.')
+                           f'Ваш ID: {uid}\nПродлить: приложение → Профиль → Подписка (оплата переводом, доступ после проверки чека).')
         else:
             await m.answer(f"{u['name']}, ваш кабинет\nЦель: {u['goal'] or 'заполните анкету'}\n"
                            f"Программа: {u['program']} · день {db.day(uid)}\nДоступ до: {stamp(u['until'])}\n"
@@ -262,6 +294,7 @@ async def worker(bot, db, community_chat=None, admins=frozenset()):
             await community.ensure_link(bot, db, community_chat)
             await community.sweep(bot, db, community_chat, admins, now)
             last_sweep = now
+        db.plan_reminders(now)  # events, consultations (both sides), new lessons, unfinished training, monthly survey
         grace = db.grace_days() * 86400
         for u in db.rows('SELECT * FROM users WHERE reminders=1 AND until>0'):
             end = u['until']
@@ -297,11 +330,14 @@ async def worker(bot, db, community_chat=None, admins=frozenset()):
 
 
 async def main():
-    config = json.loads((ROOT / 'config.json').read_text(encoding='utf-8'))
+    config = json.loads((HOME / 'config.json').read_text(encoding='utf-8'))
     admins = set(config['admin_ids'])
     if not admins or not all(isinstance(x, int) and x > 0 for x in admins):
         raise ValueError('Укажите числовые admin_ids в config.json.')
-    db = Service(ROOT / 'data' / 'fitness.sqlite3')
+    db = Service(HOME / 'data' / 'fitness.sqlite3')
+    moved = db.migrate_legacy()  # old bot lessons/completed → the app's tables; reversible, old tables untouched
+    if moved:
+        print(f'Перенесено из старых таблиц бота: {moved} записей (откат: Service.rollback_legacy).')
     chat = config.get('community_chat_id')
     if chat is not None and not (isinstance(chat, int) and chat < 0):
         raise ValueError('community_chat_id — числовой ID группы или канала (начинается с -100).')

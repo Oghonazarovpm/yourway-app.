@@ -148,4 +148,29 @@ def add_examples(db, video_dir, clip):
     for uid, status, note in ((1001, 'member', ''), (1004, 'member', ''), (1006, 'removed', 'Доступ закончился'), (1005, 'left', '')):
         db.run('INSERT OR REPLACE INTO community(uid,status,updated,note) VALUES(?,?,?,?)', (uid, status, now - 86400, note))
 
+    # ---- revision 12.2026: meals, a specialist's norm and menu, a step goal (fictional) ----
+    rows = db.rows("SELECT id FROM food_entries WHERE uid=1001 ORDER BY created DESC, id")
+    for r, meal in zip(rows, ('breakfast', 'lunch', 'breakfast', 'dinner', 'snack')):
+        db.run('UPDATE food_entries SET meal=? WHERE id=?', (meal, r['id']))
+    db.run("""INSERT OR REPLACE INTO nutrition_targets(uid,calories,protein,fat,carbs,restrictions,set_by,updated)
+              VALUES(1001,1750,105,58,200,'Без жареного; ограничить сахар',9002,?)""", (now - 3 * 86400,))
+    db.run("INSERT OR REPLACE INTO food_prefs(uid,birth_year,activity,likes,dislikes,allergies,updated) VALUES(1001,1994,'moderate','рыба, гречка','печень','орехи',?)", (now,))
+    db.run('INSERT OR REPLACE INTO step_goals(uid,steps,updated) VALUES(1001,8000,?)', (now,))
+    plan = {'days': [{'day': 1, 'meals': [
+        {'meal': 'breakfast', 'name': 'Овсянка с ягодами и йогуртом', 'ingredients': [{'name': 'Овсяные хлопья', 'grams': 50}, {'name': 'Йогурт натуральный', 'grams': 150}, {'name': 'Ягоды', 'grams': 100}],
+         'method': 'Залить хлопья горячей водой на 5 минут, добавить йогурт и ягоды.', 'calories': 390, 'protein': 18, 'fat': 8, 'carbs': 60},
+        {'meal': 'lunch', 'name': 'Гречка с индейкой и салатом', 'ingredients': [{'name': 'Гречка', 'grams': 60}, {'name': 'Филе индейки', 'grams': 130}, {'name': 'Огурцы и томаты', 'grams': 200}, {'name': 'Оливковое масло', 'grams': 7}],
+         'method': 'Отварить гречку, индейку запечь 20 минут при 190 °C, овощи нарезать и заправить маслом.', 'calories': 560, 'protein': 42, 'fat': 14, 'carbs': 55},
+        {'meal': 'snack', 'name': 'Творог с яблоком', 'ingredients': [{'name': 'Творог 5%', 'grams': 150}, {'name': 'Яблоко', 'grams': 150}],
+         'method': 'Нарезать яблоко, смешать с творогом.', 'calories': 270, 'protein': 26, 'fat': 8, 'carbs': 22},
+        {'meal': 'dinner', 'name': 'Рыба на пару с овощами и булгуром', 'ingredients': [{'name': 'Хек', 'grams': 160}, {'name': 'Брокколи и морковь', 'grams': 250}, {'name': 'Булгур', 'grams': 40}],
+         'method': 'Рыбу и овощи готовить на пару 15 минут, булгур отварить.', 'calories': 470, 'protein': 38, 'fat': 7, 'carbs': 55}]}],
+        'shopping_list': [{'name': 'Овсяные хлопья', 'grams': 50}, {'name': 'Йогурт натуральный', 'grams': 150}, {'name': 'Ягоды', 'grams': 100}, {'name': 'Гречка', 'grams': 60},
+                          {'name': 'Филе индейки', 'grams': 130}, {'name': 'Огурцы и томаты', 'grams': 200}, {'name': 'Оливковое масло', 'grams': 7}, {'name': 'Творог 5%', 'grams': 150},
+                          {'name': 'Яблоко', 'grams': 150}, {'name': 'Хек', 'grams': 160}, {'name': 'Брокколи и морковь', 'grams': 250}, {'name': 'Булгур', 'grams': 40}],
+        'note': 'Пример меню специалиста по принципу гарвардской тарелки.'}
+    db.run("INSERT INTO menus(uid,days,plan,source,author,created,updated,note) VALUES(1001,1,?,'specialist',9002,?,?,'Составлено тренером')",
+           (json.dumps(plan, ensure_ascii=False), now - 86400, now - 86400))
+    db.run("UPDATE events SET description='Отвечаем на вопросы о технике приседа и планки. Возьмите коврик.', minutes=60 WHERE title LIKE 'Эфир с тренером%'")
+    db.demo_consents()
     db.set_setting('demo_examples', '1')

@@ -33,7 +33,7 @@ def browser_context(browser, errors, who):
 
 
 def as_role(page, role):
-    page.evaluate('r => login({demo: r})', role); page.wait_for_timeout(500)
+    page.evaluate('async r => { await login({demo: r}) }', role); page.wait_for_timeout(300)
 
 
 def tab(page, label):
@@ -49,7 +49,7 @@ with sync_playwright() as p, tempfile.TemporaryDirectory() as tmp:
     cookie = lambda ctx: [c for c in ctx.cookies(PUBLIC) if c['name'] == 'yw_demo']
 
     # ---- Visitor A: full payment path inside one workspace ----
-    a.get_by_role('button', name='Начать').click(); a.wait_for_timeout(700)
+    a.get_by_role('button', name='Начать').click(); a.wait_for_function('() => !!state?.user'); a.wait_for_timeout(300)
     c = cookie(ctx_a); assert c and c[0]['httpOnly'] and c[0]['secure'] and len(c[0]['value']) == 64, c
     step('A: «Начать» creates own workspace (HttpOnly, Secure, 256-bit secret)')
     a.evaluate('profileForm()'); a.wait_for_timeout(300)
@@ -73,7 +73,8 @@ with sync_playwright() as p, tempfile.TemporaryDirectory() as tmp:
     assert cookie(ctx_b) and cookie(ctx_b)[0]['value'] != cookie(ctx_a)[0]['value']
     tab(b, 'Чеки')
     text_b = b.locator('#view').inner_text()
-    assert 'Алиса из демо A' not in text_b and b.get_by_role('button', name='Подтвердить перевод').count() == 0, text_b[:400]
+    # With examples on, B has its own sample receipt — but never A's order or name.
+    assert 'Алиса из демо A' not in text_b and f'YW-{order_id} ' not in text_b, text_b[:400]
     tab(b, 'Участницы'); assert 'Алиса из демо A' not in b.locator('#view').inner_text()
     step("B: demo admin sees no receipt and no participant of A")
     probes = b.evaluate('''async id => {

@@ -11,17 +11,22 @@ import shutil
 import io
 import json
 import math
+import os
 import sqlite3
 import time
 from pathlib import Path
 from urllib.parse import urlparse
 from aiohttp import web
 from aiogram.utils.web_app import safe_parse_webapp_init_data
+import ai as ai_mod
 import demo_examples
+import revision_api
+from types import SimpleNamespace
 import demo_workspaces
 from service import Service, digest
 
 ROOT=Path(__file__).resolve().parent
+HOME=Path(os.environ.get('YOURWAY_HOME') or ROOT)  # config.json and data/ may live apart from the code (release folder)
 
 
 def fail(message,status=400):
@@ -65,18 +70,18 @@ def create_app(db_path=None,config=None,demo=False,public_demo=False):
     ws=None
     if public_demo:
         # Each visitor works in an own workspace (own DB and files); `db` resolves to it per request. See demo_workspaces.py.
-        ws=demo_workspaces.Workspaces(Path(db_path or ROOT/'data'/'public-demo'/'x').parent/'workspaces',seed=lambda w:seed_workspace(w),
+        ws=demo_workspaces.Workspaces(Path(db_path or HOME/'data'/'public-demo'/'x').parent/'workspaces',seed=lambda w:seed_workspace(w),
                                       max_live=int(config.get('demo_workspaces_max',100)),per_ip_hour=int(config.get('demo_workspaces_per_ip_hour',10)))
         ws.workspace_cap=float(config.get('demo_workspace_cap_mb',60))*1024**2
         ws.total_cap=float(config.get('demo_total_cap_mb',3000))*1024**2
         db=demo_workspaces.CurrentDB()
     else:
-        db=Service(db_path or ROOT/'data'/'fitness.sqlite3')
+        db=Service(db_path or HOME/'data'/'fitness.sqlite3')
         if demo:db.seed_demo()
 
     def data_dir():
         if ws:return demo_workspaces.CURRENT.get().folder
-        return Path(db_path).parent if db_path else ROOT/'data'
+        return Path(db_path).parent if db_path else HOME/'data'
     def video_dir():return data_dir()/'uploads'/'video'
     def lesson_dir():return data_dir()/'uploads'/'lessons'
     admins=set(config.get('admin_ids',[]))
@@ -89,6 +94,7 @@ def create_app(db_path=None,config=None,demo=False,public_demo=False):
     def allowed(actor,target,medical=False):
         r=role(actor)
         if actor==target:return True
+        if medical and not db.consent(target,'medical'):return False  # doctor sees medical data only with this consent
         if r=='admin':return not medical
         if medical and r!='doctor':return False
         return bool(r in ('trainer','doctor') and db.rows('SELECT 1 FROM assignments WHERE staff_id=? AND uid=?',(actor,target)))
@@ -154,6 +160,8 @@ def create_app(db_path=None,config=None,demo=False,public_demo=False):
         a=db.rows('SELECT * FROM account WHERE uid=?',(uid,))
         u['account']=dict(a[0]) if a else {'consent':None,'height':None,'consultations':0}
         u['active']=db.active(uid);u['day']=db.day(uid);u['role']=role(uid)
+        u['consents']={r['kind']:{'granted':r['granted'],'revoked':r['revoked'],'version':r['version']}
+                       for r in db.rows('SELECT kind,granted,revoked,version FROM consents WHERE uid=?',(uid,))}
         u['program_ready']=db.program_ready(uid);u['free_consultations']=db.free_consultations(uid)
         u['in_grace']=db.in_grace(uid);u['grace_until']=u['until']+db.grace_days()*86400 if u['until'] else 0
         s=db.rows('SELECT id,title,program,starts FROM streams WHERE id=?',(u['stream_id'],)) if u['stream_id'] else []
@@ -174,6 +182,10 @@ def create_app(db_path=None,config=None,demo=False,public_demo=False):
             WHERE s.removed=0 AND s.starts>? AND NOT EXISTS(SELECT 1 FROM bookings b WHERE b.slot_id=s.id AND b.status='booked')
             ORDER BY s.starts LIMIT 60''',(uid,now+3600))]
 
+    def notify_doctor(slot_id,message,key):
+        r=db.rows('SELECT doctor FROM slots WHERE id=?',(slot_id,))
+        if r:db.enqueue(r[0]['doctor'],time.time(),message,key)
+
     def booking_job(bid,uid,starts,fmt):
         db.run("UPDATE jobs SET status='cancelled' WHERE key LIKE ? AND status='pending'",(f'booking:{bid}:%',))
         if starts:
@@ -182,7 +194,7 @@ def create_app(db_path=None,config=None,demo=False,public_demo=False):
     async def bootstrap(req):
         return web.json_response({'demo':demo,'public_demo':public_demo,'bot_username':config.get('bot_username','v_svoem_tempe_fit_bot'),
                                   'payment_instructions':config.get('payment_instructions','Демонстрация: не переводите деньги.' if demo else ''),
-                                  'privacy':config.get('privacy_text',''), 'ready':bool(config.get('privacy_text')) or demo,
+                                  'privacy':config.get('privacy_text',''),'medical_consent_text':config.get('medical_consent_text',''), 'ready':bool(config.get('privacy_text')) or demo,
                                   'video_max_mb':VIDEO_MAX//1024**2,'video_retention_days':RETENTION})
 
     attempts={}
@@ -251,12 +263,12 @@ def create_app(db_path=None,config=None,demo=False,public_demo=False):
             'community':community_view(uid,u),
             'questions':[question_view(q) for q in db.rows('SELECT id,form,kind,label,help,options,required,min,max FROM questions WHERE active=1 ORDER BY form,position,id')],
             'answers':{str(a['question_id']):json.loads(a['value']) for a in db.rows('SELECT question_id,value FROM answers WHERE uid=? AND checkin_id IS NULL',(uid,))},
-            'program_assignment':db.setting('program_assignment','auto')})
+            'program_assignment':db.setting('program_assignment','auto'),**app['me_extra'](uid,u)})
 
     async def offers(req):
         require_staff(req,True);d=await body(req)
         kind=text(d,'kind',30)
-        if kind not in ('subscription','consultation'):fail('Неверный тип тарифа')
+        if kind not in ('subscription','consultation','service'):fail('Неверный тип тарифа')
         currency=text(d,'currency',3).upper()
         if currency not in ('TJS','RUB','USD'):fail('Выберите TJS, RUB или USD')
         values=(text(d,'title',100),kind,num(d,'amount',1,100000000,True),currency,
@@ -341,6 +353,13 @@ def create_app(db_path=None,config=None,demo=False,public_demo=False):
                           ('approved' if action=='approve' else 'rejected',note,req['uid'],now,oid))
             db.db.execute('INSERT INTO audit(actor,action,target,created) VALUES(?,?,?,?)',(req['uid'],'order_'+action,oid,now))
         # After the payment is committed: first paid access may join an auto-join stream (own transaction).
+        if action=='approve':
+            db.enqueue(row['uid'],now,f"Оплата «{row['title']}» подтверждена. Спасибо! "+
+                       ('Доступ продлён.' if row['kind']=='subscription' else 'Услуга добавлена в ваш кабинет.'),f'order:{oid}:approved')
+            if row['kind']=='service':
+                for t in trainers_of(row['uid']):db.enqueue(t,now,f"Оплачена услуга «{row['title']}». Подготовьте её для участницы.",f'order:{oid}:staff:{t}')
+        else:
+            db.enqueue(row['uid'],now,f'Чек к заявке YW-{oid} вернули на исправление: {note} Загрузите новый чек в разделе «Подписка».',f'order:{oid}:rejected:{now:.0f}')
         if action=='approve' and row['kind']=='subscription' and first_access:
             s=db.auto_join(row['uid'],now)
             if s:db.enqueue(row['uid'],now,f"Вы в потоке «{s['title']}». Старт — {time.strftime('%d.%m',time.gmtime(s['starts']+5*3600))}.")
@@ -357,6 +376,15 @@ def create_app(db_path=None,config=None,demo=False,public_demo=False):
     def require_consent(uid):
         if not db.rows('SELECT 1 FROM account WHERE uid=? AND consent IS NOT NULL',(uid,)):
             fail('Сначала заполните анкету и согласие',409)
+
+    def require_medical(uid):
+        require_consent(uid)
+        if not db.consent(uid,'medical'):
+            fail('Для этого нужно согласие на обработку медицинских данных: Профиль → Мои данные и согласия.',409)
+
+    def consent_version(kind):
+        source=config.get('privacy_text','') if kind=='personal' else config.get('medical_consent_text','')
+        return hashlib.sha256(source.encode()).hexdigest()[:8] if source else ('демо' if demo else '')
 
     async def food(req):
         d=await body(req);uid=req['uid'];require_consent(uid)
@@ -395,6 +423,27 @@ def create_app(db_path=None,config=None,demo=False,public_demo=False):
                 else:db.db.execute('''INSERT INTO answers(uid,form,question_id,label,value,created) VALUES(?,?,?,?,?,?)
                     ON CONFLICT(uid,question_id) WHERE checkin_id IS NULL DO UPDATE SET label=excluded.label,value=excluded.value,created=excluded.created''',
                     (uid,'intake',q['id'],q['label'],json.dumps(value,ensure_ascii=False),now))
+        db.set_consent(uid,'personal',True,consent_version('personal'),now)
+        if data.get('medical') is True:db.set_consent(uid,'medical',True,consent_version('medical'),now)
+        return web.json_response({'ok':True})
+
+    async def consent(req):
+        """View is in /api/me. Grant or revoke one consent; revoking the personal one closes the app until it is given again."""
+        d=await body(req);uid=req['uid'];kind=text(d,'kind',20)
+        if kind not in ('personal','medical'):fail('Неизвестное согласие')
+        granted=d.get('granted') is True
+        if granted and kind=='personal':fail('Согласие на обработку данных даётся в анкете')
+        if granted and kind=='medical':require_consent(uid)
+        db.set_consent(uid,kind,granted,consent_version(kind))
+        return web.json_response({'ok':True})
+
+    async def account_delete(req):
+        """The member deletes her own account. Payment records stay for accounting, without the name."""
+        d=await body(req);uid=req['uid']
+        if req['role']!='member':fail('Аккаунт сотрудника удаляет администратор',409)
+        if d.get('confirm')!='УДАЛИТЬ':fail('Чтобы удалить аккаунт, введите слово УДАЛИТЬ',400)
+        db.erase_member(uid,(video_dir(),))
+        db.log(uid,'account_self_deleted',uid)
         return web.json_response({'ok':True})
 
     # ---------- Editable questionnaire and surveys ----------
@@ -487,8 +536,9 @@ def create_app(db_path=None,config=None,demo=False,public_demo=False):
     async def measure(req):
         data=await body(req);uid=req['uid']
         if not db.rows('SELECT 1 FROM account WHERE uid=? AND consent IS NOT NULL',(uid,)):fail('Сначала заполните анкету и согласие',409)
-        db.run('INSERT INTO measurements(uid,created,weight,waist) VALUES(?,?,?,?)',
-               (uid,time.time(),num(data,'weight',20,400),num(data,'waist',30,300)))
+        extra=[None if data.get(k) in (None,'') else num(data,k,30,300) for k in ('hips','chest')]  # optional volumes
+        db.run('INSERT INTO measurements(uid,created,weight,waist,hips,chest) VALUES(?,?,?,?,?,?)',
+               (uid,time.time(),num(data,'weight',20,400),num(data,'waist',30,300),*extra))
         return web.json_response({'ok':True})
 
     async def complete(req):
@@ -528,7 +578,7 @@ def create_app(db_path=None,config=None,demo=False,public_demo=False):
             if action=='doctor-cancel':db.enqueue(row['uid'],now,f'Консультация {local_time(row["starts"])} отменена врачом. Выберите другое время в разделе «Здоровье».')
             db.log(uid,'booking_'+action,row['uid'])
             return web.json_response({'ok':True})
-        require_consent(uid)
+        require_medical(uid)
         if action=='book':
             sid=num(data,'slot_id',1,10**12,True);fmt=text(data,'format',20)
             if fmt not in FORMATS:fail('Выберите формат консультации')
@@ -540,6 +590,7 @@ def create_app(db_path=None,config=None,demo=False,public_demo=False):
             except sqlite3.IntegrityError:fail('Это время уже занято. Выберите другое.',409)
             starts=db.rows('SELECT starts FROM slots WHERE id=?',(sid,))[0]['starts']
             booking_job(bid,uid,starts,fmt);db.log(uid,'booking_book',bid)
+            notify_doctor(sid,f'Новая запись: {db.user(uid)["name"]}, {local_time(starts)} (Душанбе), {FORMATS[fmt].lower()}.',f'booking:{bid}:doctor:new')
             return web.json_response({'id':bid})
         bid=num(data,'id',1,10**12,True)
         rows=db.rows("SELECT b.*,s.starts FROM bookings b JOIN slots s ON s.id=b.slot_id WHERE b.id=? AND b.uid=?",(bid,uid))
@@ -549,6 +600,7 @@ def create_app(db_path=None,config=None,demo=False,public_demo=False):
         if action=='cancel':
             db.run("UPDATE bookings SET status='cancelled',changed=? WHERE id=?",(now,bid))
             booking_job(bid,uid,None,None)
+            notify_doctor(row['slot_id'],f'Запись на {local_time(row["starts"])} отменена участницей.',f'booking:{bid}:doctor:cancel')
         elif action=='move':
             sid=num(data,'slot_id',1,10**12,True);fmt=data.get('format') or row['format']
             if fmt not in FORMATS:fail('Выберите формат консультации')
@@ -556,7 +608,9 @@ def create_app(db_path=None,config=None,demo=False,public_demo=False):
             try:
                 with db.db:db.db.execute('UPDATE bookings SET slot_id=?,format=?,changed=? WHERE id=?',(sid,fmt,now,bid))
             except sqlite3.IntegrityError:fail('Это время уже занято. Выберите другое.',409)
-            booking_job(bid,uid,db.rows('SELECT starts FROM slots WHERE id=?',(sid,))[0]['starts'],fmt)
+            new_start=db.rows('SELECT starts FROM slots WHERE id=?',(sid,))[0]['starts']
+            booking_job(bid,uid,new_start,fmt)
+            notify_doctor(sid,f'Запись перенесена на {local_time(new_start)} (Душанбе).',f'booking:{bid}:doctor:move:{sid}')
         else:fail('Неизвестное действие')
         db.log(uid,'booking_'+action,bid)
         return web.json_response({'ok':True})
@@ -613,7 +667,7 @@ def create_app(db_path=None,config=None,demo=False,public_demo=False):
             members=db.rows('SELECT id FROM users WHERE stream_id=?',(sid,)) if sid else db.rows('SELECT id FROM users WHERE until>0')
             for m in members:
                 if role(m['id'])=='member' and db.active(m['id']):
-                    db.enqueue(m['id'],max(now,starts-3600),f'Через час: «{title}» ({local_time(starts)}, время Душанбе). Ссылка — в разделе «План».',f'event:{eid}:{m["id"]}')
+                    db.enqueue(m['id'],max(now,starts-3600),f'Через час: «{title}» ({local_time(starts)}, время Душанбе). Ссылка — в разделе «План».',f'event:{eid}:1h:{int(starts)}:{m["id"]}')  # same key as Service.plan_reminders: one reminder, not two
         elif action=='delete':
             eid=num(d,'id',1,10**12,True)
             db.run('DELETE FROM events WHERE id=?',(eid,))
@@ -636,8 +690,7 @@ def create_app(db_path=None,config=None,demo=False,public_demo=False):
         return web.json_response({'ok':True})
 
     async def checkin(req):
-        data=await body(req);uid=req['uid']
-        if not db.rows('SELECT 1 FROM account WHERE uid=? AND consent IS NOT NULL',(uid,)):fail('Сначала заполните анкету',409)
+        data=await body(req);uid=req['uid'];require_medical(uid)  # wellbeing and health answers are medical data
         energy=num(data,'energy',1,5,True);mood=num(data,'mood',1,5,True);note=text(data,'note',500,False)
         answers=validate_answers('checkin',data.get('answers'));now=time.time()
         with db.db:
@@ -653,13 +706,14 @@ def create_app(db_path=None,config=None,demo=False,public_demo=False):
         members=[]
         for i in ids:
             if role(i['id'])!='member':continue
-            u=user_view(i['id']);u['measurements']=[dict(x) for x in db.rows('SELECT created,weight,waist FROM measurements WHERE uid=? ORDER BY created DESC LIMIT 10',(i['id'],))]
+            u=user_view(i['id']);u['measurements']=[dict(x) for x in db.rows('SELECT created,weight,waist,hips,chest FROM measurements WHERE uid=? ORDER BY created DESC LIMIT 10',(i['id'],))]
             u['completed']=db.rows('SELECT COUNT(*) n FROM finished WHERE uid=?',(i['id'],))[0]['n']
-            if r=='doctor':u['documents']=[dict(x) for x in db.rows('SELECT id,title,created FROM documents WHERE uid=?',(i['id'],))]
+            u['medical_consent']=db.consent(i['id'],'medical')
+            if r=='doctor':u['documents']=[dict(x) for x in db.rows('SELECT id,title,created FROM documents WHERE uid=?',(i['id'],))] if u['medical_consent'] else []
             # Questionnaire answers as asked at the time (label snapshot), plus the latest survey.
             u['answers']=[{'label':x['label'],'value':json.loads(x['value'])} for x in db.rows(
                 'SELECT a.label,a.value FROM answers a LEFT JOIN questions q ON q.id=a.question_id WHERE a.uid=? AND a.checkin_id IS NULL ORDER BY q.position,a.id',(i['id'],))]
-            last=db.rows('SELECT id,created,energy,mood,note FROM checkins WHERE uid=? ORDER BY id DESC LIMIT 1',(i['id'],))
+            last=db.rows('SELECT id,created,energy,mood,note FROM checkins WHERE uid=? ORDER BY id DESC LIMIT 1',(i['id'],)) if db.consent(i['id'],'medical') else []
             u['last_checkin']={**dict(last[0]),'answers':[{'label':x['label'],'value':json.loads(x['value'])} for x in db.rows('SELECT label,value FROM answers WHERE checkin_id=? ORDER BY id',(last[0]['id'],))]} if last else None
             members.append(u)
         return web.json_response({'members':members,'materials':[dict(x) for x in db.rows('SELECT id,program,day,title,kind,minutes,body,url,published,video_duration,video_size,video_file IS NOT NULL has_video FROM materials ORDER BY program,day')] if r=='admin' else [],
@@ -982,14 +1036,17 @@ def create_app(db_path=None,config=None,demo=False,public_demo=False):
         exp=int(time.time())+900
         w=db.watch_summary(uid,mid,row['video_duration']) if req['role']=='member' else None
         resume=w['last_position'] if w and not w['completed'] and w['last_position']<row['video_duration']-10 else 0
-        return web.json_response({'url':f'/media/lesson/{mid}?exp={exp}&sig={sign("lesson",mid,exp)}','duration':row['video_duration'],
+        # The link names the viewer: every range request re-checks her access (subscription end stops playback).
+        return web.json_response({'url':f'/media/lesson/{mid}?u={uid}&exp={exp}&sig={sign("lesson",f"{mid}:{uid}",exp)}','duration':row['video_duration'],
+                                  'expires_in':exp-int(time.time()),
                                   'resume_at':resume,'track':req['role']=='member'})
 
     async def media_lesson(req):
         mid=int(req.match_info['id'])
-        try:exp=int(req.query.get('exp',''))
+        try:exp=int(req.query.get('exp',''));viewer=int(req.query.get('u',''))
         except ValueError:raise web.HTTPForbidden()
-        if exp<time.time() or not hmac.compare_digest(sign('lesson',mid,exp),req.query.get('sig','')):raise web.HTTPForbidden()
+        if exp<time.time() or not hmac.compare_digest(sign('lesson',f'{mid}:{viewer}',exp),req.query.get('sig','')):raise web.HTTPForbidden()
+        if role(viewer)=='member' and not unlocked_material(viewer,mid):raise web.HTTPForbidden()  # access ended mid-lesson
         rows=db.rows('SELECT video_file,video_mime FROM materials WHERE id=?',(mid,))
         if not rows or not rows[0]['video_file']:raise web.HTTPNotFound()
         return web.FileResponse(lesson_dir()/rows[0]['video_file'],headers={'Content-Type':rows[0]['video_mime'],'Content-Disposition':'inline'})
@@ -1173,7 +1230,7 @@ def create_app(db_path=None,config=None,demo=False,public_demo=False):
     app.router.add_get('/',index)
     app.router.add_static('/assets/',ROOT/'web',show_index=False)
     for path,handler in [('order-queue',order_queue),('bootstrap',bootstrap),('me',me),('staff',staff_data),('export',export)]:app.router.add_get('/api/'+path,handler)
-    for path,handler in [('offers',offers),('orders',order_create),('receipts',receipt_upload),('order-decision',order_decide),('food',food),('activity',activity),('login',login),('profile',profile),('measurements',measure),('complete',complete),('checkin',checkin),('member',member_action),('material',material),('staff-role',staff_role),('documents',document),('notify',notify),('logout',logout),('reaction',reaction),('booking',booking),('slots',slots),('settings',settings),('partner',partner),('partner-settings',partner_settings),('payout',payout),('menu-request',menu_request)]:app.router.add_post('/api/'+path,handler)
+    for path,handler in [('offers',offers),('orders',order_create),('receipts',receipt_upload),('order-decision',order_decide),('food',food),('activity',activity),('login',login),('profile',profile),('measurements',measure),('complete',complete),('checkin',checkin),('member',member_action),('material',material),('staff-role',staff_role),('documents',document),('notify',notify),('logout',logout),('reaction',reaction),('booking',booking),('slots',slots),('settings',settings),('partner',partner),('partner-settings',partner_settings),('payout',payout),('menu-request',menu_request),('consent',consent),('account-delete',account_delete)]:app.router.add_post('/api/'+path,handler)
     app.router.add_get('/api/partner',partner);app.router.add_get('/api/partners',partners_admin)
     app.router.add_get('/api/questions',questions);app.router.add_post('/api/questions',questions)
     app.router.add_post('/api/streams',streams);app.router.add_post('/api/events',events)
@@ -1185,13 +1242,27 @@ def create_app(db_path=None,config=None,demo=False,public_demo=False):
     app.router.add_get('/api/video-reports/{id:\\d+}/link',video_link);app.router.add_get('/media/video/{id:\\d+}',media_video)
     app.router.add_get('/api/documents/{id:\\d+}',document)
     app.router.add_get('/api/receipts/{id:\\d+}',receipt_download)
+
+    def notify_event(eid,kind):
+        """Cancellation or a new recording reaches everyone who could see the event; one message per person and kind."""
+        e=db.rows('SELECT * FROM events WHERE id=?',(eid,))[0];now=time.time()
+        text_={'cancelled':f"Эфир «{e['title']}» ({local_time(e['starts'])}) отменён.",
+               'recording':f"Запись эфира «{e['title']}» доступна в разделе «План» → «Эфиры»."}[kind]
+        for m in db.event_audience(e,now):db.enqueue(m,now,text_,f'event:{eid}:{kind}:{m}')
+
+    # Client revision 12.2026: AI food diary, menus, steps, live events (revision_api.py).
+    app['ai']=ai_mod.provider_from_config(config) if not (demo and not config.get('anthropic_api_key')) else None
+    revision_api.register(app,SimpleNamespace(db=db,body=body,fail=fail,num=num,text=text,diary_day=diary_day,
+        require_consent=require_consent,require_staff=require_staff,allowed=allowed,config=config,demo=demo,
+        public_demo=public_demo,notify_event=notify_event))
     async def backups(app):
         while True:
             if ws:  # public demo: no backups of visitors' throwaway data; expired workspaces are deleted whole
                 ws.sweep()
                 await asyncio.sleep(600);continue
-            db.backup(Path(db_path).parent/'backups' if db_path else ROOT/'data'/'backups',
-                      keep_days=int(config.get('backup_keep_days',30)),external=config.get('backup_dir') or None)
+            db.backup(Path(db_path).parent/'backups' if db_path else HOME/'data'/'backups',
+                      keep_days=int(config.get('backup_keep_days',30)),external=config.get('backup_dir') or None,
+                      uploads=data_dir()/'uploads')  # videos and uploaded files too
             db.purge_videos(video_dir(),RETENTION)
             db.purge_receipts(int(config.get('receipt_retention_days',0)))
             await asyncio.sleep(86400)
@@ -1210,10 +1281,10 @@ def create_app(db_path=None,config=None,demo=False,public_demo=False):
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('--demo',action='store_true');p.add_argument('--public-demo-url');p.add_argument('--port',type=int,default=8780);p.add_argument('--host',default='127.0.0.1');args=p.parse_args()
     if args.public_demo_url:args.demo=True
-    cfg={'demo_clips':True,'demo_examples':True} if args.demo else json.loads((ROOT/'config.json').read_text(encoding='utf-8'))
+    cfg={'demo_clips':True,'demo_examples':True} if args.demo else json.loads((HOME/'config.json').read_text(encoding='utf-8'))
     if args.public_demo_url:  # behind the tunnel: per-visitor login limit; small upload limits for visitors' files
         cfg={'public_url':args.public_demo_url.rstrip('/'),'trust_proxy':True,'video_max_mb':25,'lesson_video_max_mb':60,'video_retention_days':1,'demo_clips':True,'demo_examples':True}
     # The public demo keeps its own folder so visitors' uploads never sit next to the working data.
-    path=ROOT/'data'/'public-demo'/'shared-preview.sqlite3' if args.public_demo_url else ROOT/'data'/('preview.sqlite3' if args.demo else 'fitness.sqlite3')
+    path=HOME/'data'/'public-demo'/'shared-preview.sqlite3' if args.public_demo_url else HOME/'data'/('preview.sqlite3' if args.demo else 'fitness.sqlite3')
     path.parent.mkdir(parents=True,exist_ok=True)
     web.run_app(create_app(path,cfg,args.demo,bool(args.public_demo_url)),host=args.host,port=args.port,access_log=None)

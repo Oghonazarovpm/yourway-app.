@@ -44,6 +44,21 @@ async function mountPlayer(m) {
   const v = modal.querySelector('.lesson-player video');
   v.addEventListener('contextmenu', e => e.preventDefault());
   if (link.resume_at) v.addEventListener('loadedmetadata', () => { v.currentTime = link.resume_at }, { once: true });
+  // The link lives 15 minutes. A long lesson or a seek after that gets a fresh link and continues from the same second;
+  // if access has ended in the meantime, the server refuses and the member sees why.
+  let renewing = false;
+  v.addEventListener('error', async () => {
+    if (renewing || !modal.open) return;
+    renewing = true;
+    const at = v.currentTime, wasPlaying = !v.paused || v.ended === false;
+    try {
+      const fresh = await api(`materials/${m.id}/video-link`);
+      v.src = fresh.url;
+      v.addEventListener('loadedmetadata', () => { v.currentTime = at; if (wasPlaying) v.play().catch(() => {}) }, { once: true });
+    } catch (err) {
+      v.insertAdjacentHTML('afterend', `<p class="form-error" role="alert">${esc(err.message || 'Видео недоступно')}</p>`);
+    } finally { setTimeout(() => { renewing = false }, 5000) }
+  });
   startTracker(v, m.id, link.track);
 }
 modal.addEventListener('close', () => stopTracker());

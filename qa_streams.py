@@ -90,7 +90,7 @@ with sync_playwright() as p:
     shot('s2-member-before-start'); go('program')
     page.get_by_role('heading', name='Дни 1–7').wait_for()  # never negative days before the start
     page.get_by_text('Тест: эфир потока').wait_for(); page.get_by_text('Тест: общий разбор').wait_for()
-    assert page.get_by_role('link', name='Подключиться').count() == 1
+    assert page.locator('.live-card').count() == 2 and page.get_by_text('Кнопка подключения появится за час до начала').count() >= 1
     shot('s3-member-program-events'); step('before start: countdown, lessons closed, stream and common events')
 
     as_role('admin'); go('staff'); tab('Контент')

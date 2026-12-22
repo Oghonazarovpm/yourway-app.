@@ -15,6 +15,8 @@ Environment=APP_PORT=8780
 Environment=TZ=Asia/Dushanbe
 ExecStart=/opt/yourway/.venv/bin/python run_product.py
 Restart=on-failure
+# run_product.py exits 1 on a configuration error: restarting would only loop, so systemd stops and logs it.
+RestartPreventExitStatus=1
 RestartSec=10
 # Hardening: the app writes only to data/.
 NoNewPrivileges=true

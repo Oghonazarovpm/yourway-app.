@@ -126,7 +126,9 @@ with sync_playwright() as p:
     go('week'); page.get_by_text('Ваши отклики').wait_for(); shot('09-week'); step('week summary')
     go('food'); shot('10-food-empty'); go('activity'); shot('11-activity'); step('food & steps stickers')
 
-    go('health'); page.get_by_text('Нет свободных консультаций').wait_for(); shot('12-health-no-consult')
+    go('health'); page.get_by_text('Нужно согласие на медицинские данные').wait_for()   # medical data need their own consent
+    page.get_by_role('button', name='Даю согласие').click(); page.wait_for_timeout(600)
+    page.get_by_text('Нет свободных консультаций').wait_for(); shot('12-health-no-consult')
     go('subscription'); page.locator('[data-buy="2"]').click()
     page.locator('dialog[open] #receipt-form [name=file]').set_input_files(files=[{'name': 'test.png', 'mimeType': 'image/png', 'buffer': PNG}])
     page.locator('dialog[open]').get_by_role('button', name='Отправить на проверку').click(); page.wait_for_selector('dialog[open]', state='detached'); page.wait_for_timeout(300)

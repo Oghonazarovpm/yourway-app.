@@ -14,5 +14,10 @@
   "receipt_retention_days": 0,
   "video_max_mb": 100,
   "video_retention_days": 30,
-  "lesson_video_max_mb": 1024
+  "lesson_video_max_mb": 1024,
+  "medical_consent_text": "",
+  "anthropic_api_key": "",
+  "ai_model": "claude-opus-5-5",
+  "ai_enabled": true,
+  "ai_in_public_demo": false
 }

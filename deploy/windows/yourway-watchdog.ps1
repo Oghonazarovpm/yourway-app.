@@ -6,6 +6,7 @@
 
 $ErrorActionPreference = 'Stop'
 $App = 'C:\Users\Admin\Desktop\YourWay-App'
+$Rel = Join-Path $App 'release'  # code of the working version; publish-release.ps1 fills it. The project folder is for development.
 $Run = Join-Path $App 'data\run'
 $Py = 'C:\Users\Admin\Desktop\Фитнес-проект\.venv\Scripts\python.exe'
 $Cf = 'C:\Program Files (x86)\cloudflared\cloudflared.exe'
@@ -33,6 +34,7 @@ try {
     $mutex = New-Object System.Threading.Mutex($false, 'Global\YourWayWatchdog')
     if (-not $mutex.WaitOne(0)) { exit 0 }
 
+    if (-not (Test-Path (Join-Path $Rel 'run_product.py'))) { Write-Log 'release folder is empty: run publish-release.ps1'; exit 0 }
     $restartBot = $false
 
     # 1. Tunnel
@@ -62,7 +64,7 @@ try {
         Write-Log 'bot stopped to pick up the new address'
     }
     if ($bot.Count -eq 0) {
-        $botPid = Start-Hidden ('cmd.exe /c "set PYTHONIOENCODING=utf-8&& set PYTHONUNBUFFERED=1&& "' + $Py + '" run_product.py > "' + (Join-Path $Run 'prod.log') + '" 2>&1"') $App
+        $botPid = Start-Hidden ('cmd.exe /c "set PYTHONIOENCODING=utf-8&& set PYTHONUNBUFFERED=1&& set YOURWAY_HOME=' + $App + '&& "' + $Py + '" run_product.py > "' + (Join-Path $Run 'prod.log') + '" 2>&1"') $Rel
         Write-Log "bot started (pid $botPid)"
     }
 
@@ -82,7 +84,7 @@ try {
             $demo | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; Start-Sleep 2; $demo = @()
         }
         if ($demo.Count -eq 0) {
-            Start-Hidden ('cmd.exe /c ""' + $Py + '" server.py --public-demo-url ' + $demoUrl + ' --port 8784 > "' + (Join-Path $Run 'demo.log') + '" 2>&1"') $App | Out-Null
+            Start-Hidden ('cmd.exe /c "set YOURWAY_HOME=' + $App + '&& "' + $Py + '" server.py --public-demo-url ' + $demoUrl + ' --port 8784 > "' + (Join-Path $Run 'demo.log') + '" 2>&1"') $Rel | Out-Null
             Set-Content -Path (Join-Path $Run 'demo-link.txt') -Value "$demoUrl`r`nДемо для клиентов; адрес обновляет yourway-watchdog.ps1" -Encoding utf8
             Write-Log "demo started: $demoUrl"
         }

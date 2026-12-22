@@ -10,12 +10,12 @@ import logging
 import os
 from aiohttp import web
 from aiogram.exceptions import TelegramNetworkError
-from server import ROOT, create_app
+from server import HOME, create_app
 import bot
 
 
 async def main():
-    config=json.loads((ROOT/'config.json').read_text(encoding='utf-8'))
+    config=json.loads((HOME/'config.json').read_text(encoding='utf-8'))
     if not config.get('token') or not config.get('admin_ids'):
         raise ValueError('Заполните token и admin_ids в config.json')
     runner=web.AppRunner(create_app(config=config),access_log=None)
@@ -35,9 +35,22 @@ async def main():
         await runner.cleanup()
 
 
+def run(entry=None):
+    """Exit codes for systemd / the Windows watchdog: 0 — stopped on purpose, 1 — configuration error (fix it; restarting
+    does not help), 2 — runtime failure (restart is useful). A crash must never look like a clean stop."""
+    try:
+        asyncio.run((entry or main)())
+        return 0
+    except KeyboardInterrupt:
+        return 0
+    except (ValueError,KeyError,FileNotFoundError,json.JSONDecodeError) as e:
+        print('Ошибка настройки: '+type(e).__name__+' — '+str(e)[:200]+'. Проверьте config.json.',file=sys.stderr)
+        return 1
+    except Exception as e:
+        print('Сбой работы: '+type(e).__name__+'. Сервис будет перезапущен.',file=sys.stderr)
+        return 2
+
+
 if __name__=='__main__':
     logging.basicConfig(level=logging.CRITICAL)
-    try:asyncio.run(main())
-    except KeyboardInterrupt:pass
-    except Exception as e:
-        print('Ошибка запуска: '+type(e).__name__+'. Проверьте настройки и отсутствие второго экземпляра бота.')
+    sys.exit(run())

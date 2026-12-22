@@ -53,9 +53,12 @@ with sync_playwright() as p:
     page.on('console', lambda m: m.type == 'error' and '429' not in m.text and errors.append(m.text))
     page.on('request', lambda r: '/api/' in r.url and r.method == 'POST' and requests.append(r.url))
     page.on('download', lambda d: requests.append('download'))
+    page.on('dialog', lambda d: (requests.append('confirm'), d.dismiss()))  # «Удалить?» asked = the button works; answer: no
     page.goto(BASE, wait_until='networkidle')
     keys = page.evaluate('() => TOUR.flatMap(([g, items]) => items.map((it, i) => [g + "|" + i, it[0]]))')
-    dead, broken, total, logins_at = [], [], 0, time.time()
+    part, parts = map(int, os.environ.get('QA_PART', '1/1').split('/'))  # split the screens between parallel runs
+    keys = keys[part - 1::parts]
+    dead, broken, total = [], [], 0
     for key, title in keys:
         page.evaluate(GOTO, key)
         controls = page.evaluate(CONTROLS)
@@ -66,14 +69,14 @@ with sync_playwright() as p:
             match = [x for x in now if x['text'] == c['text'] and x['action'] == c['action'] and x['href'] == c['href']]
             if not match: continue  # list changed by an earlier click (e.g. a slot was booked) — skip
             before, n_req, n_err = page.evaluate(SNAP), len(requests), len(errors)
-            how = page.evaluate(CLICK, match[0]['i']); page.wait_for_timeout(600)
+            page.evaluate("() => { const t = document.querySelector('#toast'); if (t) { t.hidden = true; t.textContent = '' } }")  # an old identical toast would hide the effect
+            before = page.evaluate(SNAP)
+            how = page.evaluate(CLICK, match[0]['i']); page.wait_for_timeout(1500 if c['text'] == 'Скопировать' else 600)  # copy falls back after 0.7 s
             after = page.evaluate(SNAP); total += 1
             if len(errors) > n_err: broken.append((title, c['text'], errors[n_err:])); continue
             if how in ('external', 'validation'): continue
             if c['current']: continue  # the section/filter already shown — nothing to change is expected
             if before == after and len(requests) == n_req: dead.append((title, c['text'] or c['tag'], c['action'] or c['href']))
-            if page.evaluate('() => window.__logins || 0') >= 12:  # stay under 15 logins/minute
-                time.sleep(max(0, 62 - (time.time() - logins_at))); page.evaluate('() => window.__logins = 0'); logins_at = time.time()
     print(json.dumps({'screens': len(keys), 'controls_clicked': total}, ensure_ascii=False))
     for t, b, a in dead: print(f'НИЧЕГО НЕ ДЕЛАЕТ: {t} → «{b}» ({a})')
     for t, b, e in broken: print(f'ОШИБКА: {t} → «{b}»: {e[0][:200]}')

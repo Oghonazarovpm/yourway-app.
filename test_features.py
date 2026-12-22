@@ -52,7 +52,7 @@ class FeatureTests(ProductTests):
         r = await self.client.post('/api/booking', json={'action': 'move', 'id': bid, 'slot_id': slots[1]['id']}, headers=h)
         self.assertEqual(r.status, 200)
         self.assertIn(slots[0]['id'], [s['id'] for s in (await self.me(h))['slots']])
-        jobs = self.db.rows("SELECT status FROM jobs WHERE key LIKE ? ORDER BY id", (f'booking:{bid}:%',))
+        jobs = self.db.rows("SELECT status FROM jobs WHERE key LIKE ? AND key NOT LIKE ? ORDER BY id", (f'booking:{bid}:%', '%:doctor:%'))  # member reminders; the doctor's own messages are checked in test_revision
         self.assertEqual([j['status'] for j in jobs], ['cancelled', 'pending'])
         # Doctor marks it held: balance decreases once.
         self.assertEqual((await self.client.post('/api/booking', json={'action': 'done', 'id': bid}, headers=doctor)).status, 200)

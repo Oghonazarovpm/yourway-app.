@@ -39,7 +39,6 @@ with sync_playwright() as p:
         report.append(f"{title}: {shown['role']}/{shown['page']}{'/' + shown['tab'] if shown['tab'] else ''}{' · ' + shown['dialog'] if shown['dialog'] else ''}")
         page.screenshot(path=str(OUT / f'tour-{n:02}.png'))
         if page.locator('dialog[open]').count(): page.keyboard.press('Escape')
-        time.sleep(3.5)  # stay under the 15 logins/minute limit
     print('\n'.join(report))
     print(json.dumps({'screens': len(report), 'errors': errors}, ensure_ascii=False))
     assert not errors, errors

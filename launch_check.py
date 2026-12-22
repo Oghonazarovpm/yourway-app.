@@ -6,6 +6,7 @@
 Exit code 0 — no blockers (warnings may remain), 1 — something must be fixed before launch.
 """
 import argparse
+import os
 import json
 import re
 import shutil
@@ -18,6 +19,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parent
+HOME = Path(os.environ.get('YOURWAY_HOME') or ROOT)  # config.json and data/ may live apart from the code (release folder)
 DEMO_IDS = (1001, 1002, 1003, 9001, 9002, 9003, 9004)
 
 
@@ -158,7 +160,7 @@ def check(config_path, db_path, online=False):
 
 def main(argv=None):
     a = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    a.add_argument('--config', default=str(ROOT / 'config.json')); a.add_argument('--db', default=str(ROOT / 'data' / 'fitness.sqlite3'))
+    a.add_argument('--config', default=str(HOME / 'config.json')); a.add_argument('--db', default=str(HOME / 'data' / 'fitness.sqlite3'))
     a.add_argument('--online', action='store_true')
     args = a.parse_args(argv)
     results = check(args.config, args.db, args.online)
